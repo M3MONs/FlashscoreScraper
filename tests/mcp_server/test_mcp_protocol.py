@@ -306,4 +306,92 @@ def test_mcp_full_agent_authoring_and_execution_flow(tmp_path: Path) -> None:
             builtin_del = await session.call_tool("delete_module", {"sport": "football", "module_id": "stats"})
             assert builtin_del.is_error is True
 
+            # 10. file:// URLs must be rejected by fetch_page_snapshot
+            file_snap = await session.call_tool("fetch_page_snapshot", {"url": "file:///etc/passwd"})
+            assert file_snap.is_error is True
+
+            # 11. SystemExit inside a saved custom module must fail only run_module, not kill the MCP server
+            exit_code = """
+from modules.base import BaseSportModule, ModuleKind
+class ExitMod(BaseSportModule):
+    sport = "tennis"
+    module_id = "exit_mod"
+    kind = ModuleKind.CUSTOM
+    def parse(self, soup, context):
+        raise SystemExit(0)
+"""
+            exit_saved = _decode_tool_result(
+                await session.call_tool(
+                    "save_module",
+                    {
+                        "sport": "tennis",
+                        "module_id": "exit_mod",
+                        "kind": "custom",
+                        "code": exit_code,
+                        "description": "Raises SystemExit",
+                    },
+                )
+            )
+            assert exit_saved["saved"] is True
+            exit_run = await session.call_tool("run_module", {"url": TENNIS_EVENT_URL, "module_id": "exit_mod"})
+            assert exit_run.is_error is True
+            # Server must still respond normally after SystemExit in subprocess
+            tools_after = await session.list_tools()
+            assert len(tools_after.tools) == 9
+
     anyio.run(_run)
+
+
+def test_browser_session_rejects_non_http_urls_and_handles_load_more_and_disconnect() -> None:
+    import asyncio
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    from mcp_server.browser_session import AsyncPlaywrightSession, validate_http_url
+
+    with pytest.raises(ValueError, match="only http and https"):
+        validate_http_url("file:///etc/passwd")
+    with pytest.raises(ValueError, match="only http and https"):
+        validate_http_url("javascript:alert(1)")
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            html = """<html><body><div class="item">1</div>
+                <button id="more" onclick="
+                    const d = document.createElement('div');
+                    d.className = 'item'; d.textContent = '2';
+                    document.body.appendChild(d); this.style.display = 'none';
+                ">More</button>
+            </body></html>"""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(html.encode())
+
+    srv = HTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    async def _run() -> None:
+        sess = AsyncPlaywrightSession()
+        try:
+            with pytest.raises(ValueError, match="only http and https"):
+                await sess.fetch_page("file:///etc/passwd")
+
+            h1 = await sess.fetch_page(f"http://127.0.0.1:{port}/", load_more_selector="#more", timeout=5)
+            assert ">2<" in h1
+
+            assert sess._browser is not None
+            await sess._browser.close()
+            h2 = await sess.fetch_page(f"http://127.0.0.1:{port}/", timeout=5)
+            assert ">1<" in h2
+        finally:
+            await sess.close()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        srv.shutdown()
