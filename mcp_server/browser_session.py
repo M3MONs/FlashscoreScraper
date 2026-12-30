@@ -92,17 +92,26 @@ class AsyncPlaywrightSession:
 
             await page.route("**/*", _route_handler)
 
-            try:
-                wait_until = "load" if wait_for_selector else "networkidle"
+            async def _load() -> str:
+                wait_until = "domcontentloaded" if wait_for_selector else "networkidle"
                 await page.goto(url, wait_until=wait_until, timeout=timeout * 1000)
                 if wait_for_selector:
                     await page.wait_for_selector(wait_for_selector, timeout=timeout * 1000)
                 if load_more_selector and wait_for_selector:
                     await self._click_load_more(page, load_more_selector, wait_for_selector, timeout)
                 return await page.content()
+
+            try:
+                return await asyncio.wait_for(_load(), timeout=timeout + 10)
             finally:
-                await page.close()
-                await context.close()
+                try:
+                    await asyncio.wait_for(page.close(), timeout=5)
+                except Exception:
+                    pass
+                try:
+                    await asyncio.wait_for(context.close(), timeout=5)
+                except Exception:
+                    pass
 
     async def _click_load_more(self, page: Page, load_more_selector: str, item_selector: str, timeout: int) -> None:
         for _ in range(self._MAX_LOAD_MORE_CLICKS):

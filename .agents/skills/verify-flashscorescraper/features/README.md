@@ -40,3 +40,4 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 - [Odds scraping](./odds-scraping.md) covers scraping bookmaker odds markets and filtering by `--odds` and `--bookmakers`.
 - [Event info scraping](./event-info-scraping.md) covers auto-detecting available match context tabs (`standings`, `draw`) and parsing structured tables/brackets.
 - [Library API and error handling](./library-and-error-handling.md) covers the public Python `flashscorescraper` module functions and invalid-URL / `curl` engine behavior.
+- [MCP server and custom sport modules](./mcp-sport-modules.md) covers `flashscorescraper-mcp` (`stdio` and `streamable-http`), DOM snapshot inspection, AST-validated authoring and registration of modules for new sports, and CLI/MCP execution with visual cross-checking.

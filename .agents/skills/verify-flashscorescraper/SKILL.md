@@ -34,9 +34,10 @@ uv run python .agents/skills/verify-flashscorescraper/scripts/verify_flashscore.
 
 What `doctor` verifies:
 - Repository root (`pyproject.toml` and `main.py` present) and Python `>=3.13`.
-- Installed versions of `beautifulsoup4`, `soupsieve`, `playwright`, `curl-cffi`, `pytest`, and `flashscorescraper`.
+- Installed versions of `beautifulsoup4`, `soupsieve`, `playwright`, `curl-cffi`, `mcp`, `pytest`, and `flashscorescraper`.
 - Playwright async Chromium launches cleanly, renders a `data:` page, and closes cleanly.
 - `curl_cffi.requests` imports and supports the `safari15_3` impersonation profile referenced in `engines/curl_engine.py`.
+- `flashscorescraper-mcp` starts over `stdio`, completes MCP `initialize`, lists all 9 tools, reads `flashscore://guide/authoring`, and answers `list_capabilities`.
 - `uv run pytest` passes the unit test suite (optional `--skip-pytest` flag when re-checking quickly).
 
 Do not proceed to live feature drives if `doctor` fails.
@@ -135,4 +136,6 @@ ls -la "/tmp/flashscorescraper-verification/$RUN_ID"
   - `cli --run-id <id> --feature <feature> --entry-point <label> [--name <step>] -- <command...>`
   - `screenshot --run-id <id> --feature <feature> --name <basename> --url <url> [--wait-selector <css>] [--timeout <sec>] [--full-page]`
   - `library-check --run-id <id> --league-url <url> --finished-match-url <url> [--upcoming-match-url <url>] [--timeout <sec>]`
+  - `mcp-http-check --run-id <id> [--port <port>] [--modules-dir <dir>]`
+  - `mcp-session --run-id <id> --feature <feature> --name <step> --steps-file <json> [--modules-dir <dir>]`
   - `cleanup --run-id <id>`
