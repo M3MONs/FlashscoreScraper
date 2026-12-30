@@ -82,13 +82,55 @@ class ModuleValidator:
             "__loader__",
             "__spec__",
         }
-    )
+    ) | FORBIDDEN_CALLS
     ALLOWED_DUNDER_ATTRS: frozenset[str] = frozenset(
         {
             "__dataclass_fields__",
-            "__dict__",
             "__init__",
             "__name__",
+        }
+    )
+    FORBIDDEN_ATTRS: frozenset[str] = frozenset(
+        {
+            "builtins",
+            "code",
+            "codecs",
+            "ctypes",
+            "fcntl",
+            "ftplib",
+            "gc",
+            "glob",
+            "http",
+            "importlib",
+            "inspect",
+            "io",
+            "linecache",
+            "marshal",
+            "multiprocessing",
+            "nt",
+            "os",
+            "pathlib",
+            "pickle",
+            "pkgutil",
+            "platform",
+            "posix",
+            "pty",
+            "resource",
+            "runpy",
+            "shutil",
+            "signal",
+            "site",
+            "smtplib",
+            "socket",
+            "ssl",
+            "subprocess",
+            "sys",
+            "sysconfig",
+            "tempfile",
+            "threading",
+            "traceback",
+            "urllib",
+            "webbrowser",
         }
     )
 
@@ -113,6 +155,11 @@ class ModuleValidator:
 
         errors: list[str] = []
         has_class = False
+        direct_call_name_ids: set[int] = set()
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in cls.FORBIDDEN_CALLS:
+                direct_call_name_ids.add(id(node.func))
 
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef):
@@ -126,30 +173,33 @@ class ModuleValidator:
                     errors.append("Relative imports are not allowed in custom sport modules")
                 elif not cls._is_import_allowed(node.module):
                     errors.append(f"Disallowed import from: '{node.module}'")
+                else:
+                    for alias in node.names:
+                        if alias.name == "*":
+                            errors.append(f"Wildcard import is not allowed: 'from {node.module} import *'")
+                        elif (
+                            alias.name in cls.FORBIDDEN_ATTRS
+                            or alias.name in cls.FORBIDDEN_NAMES
+                            or (alias.name.startswith("__") and alias.name.endswith("__"))
+                        ):
+                            errors.append(f"Disallowed import symbol: 'from {node.module} import {alias.name}'")
             elif isinstance(node, ast.Call):
-                func_name = cls._extract_call_name(node.func)
-                if func_name in cls.FORBIDDEN_CALLS:
-                    errors.append(f"Disallowed call: '{func_name}()'")
+                if isinstance(node.func, ast.Name) and node.func.id in cls.FORBIDDEN_CALLS:
+                    errors.append(f"Disallowed call: '{node.func.id}()'")
             elif isinstance(node, ast.Name):
-                if node.id in cls.FORBIDDEN_NAMES:
+                if node.id in cls.FORBIDDEN_NAMES and id(node) not in direct_call_name_ids:
                     errors.append(f"Disallowed identifier: '{node.id}'")
             elif isinstance(node, ast.Attribute):
                 attr = node.attr
                 if attr.startswith("__") and attr.endswith("__") and attr not in cls.ALLOWED_DUNDER_ATTRS:
                     errors.append(f"Disallowed dunder attribute access: '.{attr}'")
+                elif attr in cls.FORBIDDEN_ATTRS:
+                    errors.append(f"Disallowed attribute access: '.{attr}'")
 
         if not has_class:
             errors.append("Module code must define a BaseSportModule subclass")
 
         return errors
-
-    @staticmethod
-    def _extract_call_name(node: ast.AST) -> str | None:
-        if isinstance(node, ast.Name):
-            return node.id
-        if isinstance(node, ast.Attribute):
-            return node.attr
-        return None
 
     def dry_run(
         self,
@@ -157,7 +207,7 @@ class ModuleValidator:
         *,
         sport: str,
         module_id: str,
-        kind: ModuleKind | str,
+        kind: ModuleKind | str | None,
         html: str | None = None,
         url: str | None = None,
         params: dict[str, Any] | None = None,
@@ -166,7 +216,7 @@ class ModuleValidator:
         try:
             clean_sport = validate_slug(sport, "sport")
             clean_module_id = validate_slug(module_id, "module_id")
-            clean_kind = kind if isinstance(kind, ModuleKind) else ModuleKind(kind)
+            clean_kind = None if kind is None else (kind if isinstance(kind, ModuleKind) else ModuleKind(kind))
         except ValueError as exc:
             return ValidationResult(ok=False, errors=[str(exc)])
 
@@ -175,10 +225,11 @@ class ModuleValidator:
             return ValidationResult(ok=False, errors=ast_errors)
 
         payload = {
+            "mode": "dry_run",
             "code": code,
             "sport": clean_sport,
             "module_id": clean_module_id,
-            "kind": clean_kind.value,
+            "kind": clean_kind.value if clean_kind is not None else None,
             "html": html,
             "url": url or "https://www.flashscore.com/",
             "params": params or {},

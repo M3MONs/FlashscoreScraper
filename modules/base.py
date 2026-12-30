@@ -6,7 +6,31 @@ from typing import Any, Literal
 
 from bs4 import BeautifulSoup
 
-SLUG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,48}$")
+SLUG_PATTERN = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,48}\Z")
+
+
+def safe_int(value: Any, default: int = 1) -> int:
+    """Converts value to int safely, returning default for None, bool, or invalid values."""
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def normalize_slug_variants(text: str) -> tuple[str, ...]:
+    """Returns candidate slug forms for matching UI labels/aliases against module_ids."""
+    lowered = text.strip().lower()
+    if not lowered:
+        return ()
+    hyphenated = re.sub(r"[^a-z0-9]+", "-", lowered).strip("-")
+    underscored = re.sub(r"[^a-z0-9]+", "_", lowered).strip("_")
+    variants: list[str] = []
+    for candidate in (lowered, hyphenated, underscored):
+        if candidate and candidate not in variants:
+            variants.append(candidate)
+    return tuple(variants)
 
 
 def validate_slug(value: str, label: str = "identifier") -> str:
@@ -89,7 +113,7 @@ class ModuleMeta:
             load_more_selector=data.get("load_more_selector"),
             sections=tuple(data.get("sections") or ()),
             sample_url=data.get("sample_url"),
-            version=int(data.get("version", 1)),
+            version=safe_int(data.get("version"), 1),
             status="error" if data.get("status") == "error" else "active",
             error=data.get("error"),
         )

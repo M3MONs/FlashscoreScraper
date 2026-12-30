@@ -1,8 +1,12 @@
+from collections.abc import Iterator
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 from pathlib import Path
 import shutil
 import tempfile
+import threading
 from typing import Any
 
 from modules.base import ModuleMeta, validate_slug
@@ -25,6 +29,8 @@ class ModuleStore:
 
     def __init__(self, root_dir: Path | str | None = None) -> None:
         self.root_dir = resolve_modules_dir(root_dir)
+        self._thread_lock = threading.RLock()
+        self._lock_state = threading.local()
 
     def module_dir(self, sport: str, module_id: str) -> Path:
         clean_sport = validate_slug(sport, "sport")
@@ -70,14 +76,50 @@ class ModuleStore:
             return None
         return path.read_text(encoding="utf-8")
 
-    def write(self, meta: ModuleMeta, code: str, fixture_html: str | None = None) -> Path:
-        target_dir = self.module_dir(meta.sport, meta.module_id)
-        target_dir.mkdir(parents=True, exist_ok=True)
-        self._atomic_write(target_dir / "module.py", code)
-        self._atomic_write(target_dir / "meta.json", json.dumps(meta.to_dict(), indent=2, ensure_ascii=False) + "\n")
-        if fixture_html is not None:
-            self._atomic_write(target_dir / "fixture.html", fixture_html)
-        return target_dir
+    @contextmanager
+    def locked(self) -> Iterator[None]:
+        """Acquires a re-entrant thread + cross-process exclusive lock for this modules directory."""
+        depth = getattr(self._lock_state, "depth", 0)
+        if depth > 0:
+            self._lock_state.depth = depth + 1
+            try:
+                yield
+            finally:
+                self._lock_state.depth = depth
+            return
+
+        with self._thread_lock:
+            self.root_dir.mkdir(parents=True, exist_ok=True)
+            lock_path = self.root_dir / ".registry.lock"
+            with open(lock_path, "a+", encoding="utf-8") as lock_file:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                self._lock_state.depth = 1
+                try:
+                    yield
+                finally:
+                    self._lock_state.depth = 0
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    def write(
+        self,
+        meta: ModuleMeta,
+        code: str,
+        fixture_html: str | None = None,
+        *,
+        overwrite: bool = True,
+    ) -> Path:
+        with self.locked():
+            if not overwrite and self.exists(meta.sport, meta.module_id):
+                raise FileExistsError(
+                    f"Custom module '{meta.sport}/{meta.module_id}' already exists on disk. Pass overwrite=True to update it."
+                )
+            target_dir = self.module_dir(meta.sport, meta.module_id)
+            target_dir.mkdir(parents=True, exist_ok=True)
+            self._atomic_write(target_dir / "module.py", code)
+            self._atomic_write(target_dir / "meta.json", json.dumps(meta.to_dict(), indent=2, ensure_ascii=False) + "\n")
+            if fixture_html is not None:
+                self._atomic_write(target_dir / "fixture.html", fixture_html)
+            return target_dir
 
     def delete(self, sport: str, module_id: str) -> None:
         target_dir = self.module_dir(sport, module_id)

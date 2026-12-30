@@ -1,15 +1,13 @@
-import importlib.util
-import inspect
 import logging
 from pathlib import Path
-import sys
 import threading
 from typing import Any
 
 from models.sports import Sports
-from modules.base import BaseSportModule, ModuleKind, ModuleMeta, TargetType, validate_slug
+from modules.base import BaseSportModule, ModuleKind, ModuleMeta, TargetType, safe_int, validate_slug
 from modules.builtin_adapters import build_builtin_modules
 from modules.store import ModuleStore
+from modules.subprocess_module import SubprocessSportModule
 from modules.validator import ModuleValidator, ValidationResult
 
 logger = logging.getLogger(__name__)
@@ -27,8 +25,7 @@ class ModuleRegistry:
         self.validator = validator or ModuleValidator()
         self._lock = threading.RLock()
         self._builtins: dict[tuple[str, str], tuple[ModuleMeta, type[BaseSportModule]]] = build_builtin_modules()
-        self._custom: dict[tuple[str, str], tuple[ModuleMeta, type[BaseSportModule] | None]] = {}
-        self._load_counter = 0
+        self._custom: dict[tuple[str, str], tuple[ModuleMeta, Path | None]] = {}
         self.reload_custom_modules()
 
     def list_sports(self) -> list[str]:
@@ -88,10 +85,10 @@ class ModuleRegistry:
                 _, cls = self._builtins[key]
                 return cls()
             if key in self._custom:
-                meta, cls = self._custom[key]
-                if cls is None or meta.status != "active":
+                meta, module_path = self._custom[key]
+                if module_path is None or meta.status != "active":
                     raise RuntimeError(f"Custom module '{sport}/{module_id}' is quarantined: {meta.error}")
-                return cls()
+                return SubprocessSportModule(meta, module_path)
         raise KeyError(f"Module '{sport}/{module_id}' not found")
 
     def get_by_kind(self, sport: str, kind: ModuleKind | str) -> BaseSportModule | None:
@@ -100,18 +97,18 @@ class ModuleRegistry:
             for (s, _), (meta, cls) in self._builtins.items():
                 if s == sport and meta.kind == clean_kind:
                     return cls()
-            for (s, _), (meta, cls) in self._custom.items():
-                if s == sport and meta.kind == clean_kind and meta.status == "active" and cls is not None:
-                    return cls()
+            for (s, _), (meta, module_path) in self._custom.items():
+                if s == sport and meta.kind == clean_kind and meta.status == "active" and module_path is not None:
+                    return SubprocessSportModule(meta, module_path)
         return None
 
     def get_custom_by_kind(self, sport: str, kind: ModuleKind | str) -> list[BaseSportModule]:
         clean_kind = kind if isinstance(kind, ModuleKind) else ModuleKind(kind)
         with self._lock:
             results: list[BaseSportModule] = []
-            for (s, _), (meta, cls) in self._custom.items():
-                if s == sport and meta.kind == clean_kind and meta.status == "active" and cls is not None:
-                    results.append(cls())
+            for (s, _), (meta, module_path) in self._custom.items():
+                if s == sport and meta.kind == clean_kind and meta.status == "active" and module_path is not None:
+                    results.append(SubprocessSportModule(meta, module_path))
             return results
 
     def read_source(self, sport: str, module_id: str) -> tuple[ModuleMeta, str]:
@@ -123,6 +120,15 @@ class ModuleRegistry:
                 raise KeyError(f"Custom module '{sport}/{module_id}' not found")
             meta = self._custom[key][0]
         return meta, self.store.read_code(sport, module_id)
+
+    def _read_disk_version(self, sport: str, module_id: str) -> int:
+        try:
+            raw = self.store.read_meta(sport, module_id)
+            if isinstance(raw, dict):
+                return safe_int(raw.get("version"), 0)
+        except Exception:
+            pass
+        return 0
 
     def save_custom(
         self,
@@ -149,11 +155,11 @@ class ModuleRegistry:
                     "Choose a new module_id or target a sport without a built-in module."
                 )
             existing = self._custom.get(key)
-            if existing is not None and not overwrite:
+            if not overwrite and (existing is not None or self.store.exists(clean_sport, clean_module_id)):
                 raise FileExistsError(
                     f"Custom module '{clean_sport}/{clean_module_id}' already exists. Pass overwrite=True to update it."
                 )
-            next_version = (existing[0].version + 1) if existing is not None else 1
+            preview_version = (existing[0].version + 1) if existing is not None else 1
 
         validation = self.validator.dry_run(
             code,
@@ -173,40 +179,56 @@ class ModuleRegistry:
                     description=description,
                     source="custom",
                     sample_url=sample_url,
-                    version=next_version,
+                    version=preview_version,
                     status="error",
                     error="; ".join(validation.errors),
                 ),
                 validation,
             )
 
-        final_meta = ModuleMeta(
-            sport=validation.meta.sport,
-            module_id=validation.meta.module_id,
-            kind=validation.meta.kind,
-            target=validation.meta.target,
-            description=description or validation.meta.description,
-            source="custom",
-            url_path=validation.meta.url_path,
-            wait_for_selector=validation.meta.wait_for_selector,
-            load_more_selector=validation.meta.load_more_selector,
-            sections=validation.meta.sections,
-            sample_url=sample_url or url,
-            version=next_version,
-            status="active",
-            error=None,
-        )
+        with self._lock, self.store.locked():
+            if key in self._builtins:
+                raise ValueError(
+                    f"Cannot overwrite built-in module '{clean_sport}/{clean_module_id}'. "
+                    "Choose a new module_id or target a sport without a built-in module."
+                )
+            existing = self._custom.get(key)
+            exists_on_disk = self.store.exists(clean_sport, clean_module_id)
+            if not overwrite and (existing is not None or exists_on_disk):
+                raise FileExistsError(
+                    f"Custom module '{clean_sport}/{clean_module_id}' already exists. Pass overwrite=True to update it."
+                )
 
-        with self._lock:
-            mod_dir = self.store.write(final_meta, code, fixture_html=html)
-            cls = self._load_module_class(mod_dir / "module.py", clean_sport, clean_module_id, clean_kind)
-            self._custom[key] = (final_meta, cls)
+            current_version = max(
+                existing[0].version if existing is not None else 0,
+                self._read_disk_version(clean_sport, clean_module_id) if exists_on_disk else 0,
+            )
+            next_version = current_version + 1
+
+            final_meta = ModuleMeta(
+                sport=validation.meta.sport,
+                module_id=validation.meta.module_id,
+                kind=validation.meta.kind,
+                target=validation.meta.target,
+                description=description or validation.meta.description,
+                source="custom",
+                url_path=validation.meta.url_path,
+                wait_for_selector=validation.meta.wait_for_selector,
+                load_more_selector=validation.meta.load_more_selector,
+                sections=validation.meta.sections,
+                sample_url=sample_url or url,
+                version=next_version,
+                status="active",
+                error=None,
+            )
+            mod_dir = self.store.write(final_meta, code, fixture_html=html, overwrite=overwrite)
+            self._custom[key] = (final_meta, mod_dir / "module.py")
 
         return final_meta, validation
 
     def delete_custom(self, sport: str, module_id: str) -> None:
         key = (validate_slug(sport, "sport"), validate_slug(module_id, "module_id"))
-        with self._lock:
+        with self._lock, self.store.locked():
             if key in self._builtins:
                 raise ValueError(f"Cannot delete built-in module '{sport}/{module_id}'")
             if key not in self._custom and not self.store.exists(sport, module_id):
@@ -216,13 +238,13 @@ class ModuleRegistry:
 
     def reload_custom_modules(self) -> list[ModuleMeta]:
         with self._lock:
-            loaded: dict[tuple[str, str], tuple[ModuleMeta, type[BaseSportModule] | None]] = {}
+            loaded: dict[tuple[str, str], tuple[ModuleMeta, Path | None]] = {}
             for sport, module_id, mod_dir in self.store.list_entries():
                 if (sport, module_id) in self._builtins:
                     logger.warning("Skipping custom module '%s/%s': shadowed by built-in module", sport, module_id)
                     continue
-                meta_obj, cls = self._load_entry_safely(sport, module_id, mod_dir)
-                loaded[(sport, module_id)] = (meta_obj, cls)
+                meta_obj, module_path = self._load_entry_safely(sport, module_id, mod_dir)
+                loaded[(sport, module_id)] = (meta_obj, module_path)
             self._custom = loaded
             return [meta for meta, _ in self._custom.values()]
 
@@ -231,78 +253,61 @@ class ModuleRegistry:
         sport: str,
         module_id: str,
         mod_dir: Path,
-    ) -> tuple[ModuleMeta, type[BaseSportModule] | None]:
+    ) -> tuple[ModuleMeta, Path | None]:
         raw_meta: dict[str, Any] = {}
+        module_path = mod_dir / "module.py"
         try:
-            raw_meta = self.store.read_meta(sport, module_id) or {}
-            code = (mod_dir / "module.py").read_text(encoding="utf-8")
+            loaded_meta = self.store.read_meta(sport, module_id)
+            if isinstance(loaded_meta, dict):
+                raw_meta = loaded_meta
+
+            code = module_path.read_text(encoding="utf-8")
             ast_errors = self.validator.validate_ast(code)
             if ast_errors:
                 raise ValueError("; ".join(ast_errors))
 
-            expected_kind = ModuleKind(raw_meta["kind"]) if "kind" in raw_meta else None
-            cls = self._load_module_class(mod_dir / "module.py", sport, module_id, expected_kind)
-            meta = cls.build_meta(
-                source="custom",
-                description=raw_meta.get("description") or cls.description,
-                sample_url=raw_meta.get("sample_url"),
-                version=int(raw_meta.get("version", 1)),
+            expected_kind = ModuleKind(raw_meta["kind"]) if "kind" in raw_meta and raw_meta["kind"] is not None else None
+            validation = self.validator.dry_run(
+                code,
+                sport=sport,
+                module_id=module_id,
+                kind=expected_kind,
+                html=None,
             )
-            return meta, cls
+            if not validation.ok or validation.meta is None:
+                raise ValueError("; ".join(validation.errors) or "Module validation failed")
+
+            meta = ModuleMeta(
+                sport=validation.meta.sport,
+                module_id=validation.meta.module_id,
+                kind=validation.meta.kind,
+                target=validation.meta.target,
+                description=str(raw_meta.get("description") or validation.meta.description),
+                source="custom",
+                url_path=validation.meta.url_path,
+                wait_for_selector=validation.meta.wait_for_selector,
+                load_more_selector=validation.meta.load_more_selector,
+                sections=validation.meta.sections,
+                sample_url=raw_meta.get("sample_url"),
+                version=safe_int(raw_meta.get("version"), 1),
+                status="active",
+                error=None,
+            )
+            return meta, module_path
         except Exception as exc:
             logger.error("Quarantining broken custom module '%s/%s': %s", sport, module_id, exc)
+            valid_kinds = {k.value for k in ModuleKind}
+            valid_targets = {t.value for t in TargetType}
             quarantined = ModuleMeta(
                 sport=sport,
                 module_id=module_id,
-                kind=ModuleKind(raw_meta["kind"]) if raw_meta.get("kind") in {k.value for k in ModuleKind} else ModuleKind.CUSTOM,
-                target=TargetType(raw_meta["target"]) if raw_meta.get("target") in {t.value for t in TargetType} else TargetType.EVENT,
-                description=str(raw_meta.get("description", "")),
+                kind=ModuleKind(raw_meta["kind"]) if raw_meta.get("kind") in valid_kinds else ModuleKind.CUSTOM,
+                target=TargetType(raw_meta["target"]) if raw_meta.get("target") in valid_targets else TargetType.EVENT,
+                description=str(raw_meta.get("description") or ""),
                 source="custom",
                 sample_url=raw_meta.get("sample_url"),
-                version=int(raw_meta.get("version", 1)),
+                version=safe_int(raw_meta.get("version"), 1),
                 status="error",
                 error=str(exc),
             )
             return quarantined, None
-
-    def _load_module_class(
-        self,
-        module_path: Path,
-        expected_sport: str,
-        expected_module_id: str,
-        expected_kind: ModuleKind | None,
-    ) -> type[BaseSportModule]:
-        self._load_counter += 1
-        module_name = f"_flashscore_custom_modules.{expected_sport}.{expected_module_id}.v{self._load_counter}"
-        spec = importlib.util.spec_from_file_location(module_name, module_path)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Cannot load spec from {module_path}")
-
-        py_module = importlib.util.module_from_spec(spec)
-        sys.modules[module_name] = py_module
-        try:
-            spec.loader.exec_module(py_module)
-        finally:
-            sys.modules.pop(module_name, None)
-
-        candidates = [
-            obj
-            for obj in vars(py_module).values()
-            if inspect.isclass(obj)
-            and issubclass(obj, BaseSportModule)
-            and obj is not BaseSportModule
-            and not inspect.isabstract(obj)
-        ]
-        if len(candidates) != 1:
-            raise ValueError(f"Expected exactly 1 concrete BaseSportModule subclass in {module_path}, found {len(candidates)}")
-
-        cls = candidates[0]
-        meta = cls.build_meta(source="custom")
-        if meta.sport != expected_sport or meta.module_id != expected_module_id:
-            raise ValueError(
-                f"Module identity mismatch: class declares '{meta.sport}/{meta.module_id}', "
-                f"directory is '{expected_sport}/{expected_module_id}'"
-            )
-        if expected_kind is not None and meta.kind != expected_kind:
-            raise ValueError(f"Module kind mismatch: class declares '{meta.kind.value}', expected '{expected_kind.value}'")
-        return cls
