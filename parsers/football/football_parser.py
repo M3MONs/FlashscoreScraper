@@ -29,7 +29,7 @@ class FootballParser(BaseParser, sport_type=Sports.FOOTBALL.value):
 
     def _parse_odds(self, url: str, data: Any, odds_type: str, odds_filter: OddsFilter | None = None) -> OddsParserResult:
         self.logger.debug(f"Parsing football odds from URL: {url}")
-        parser = BaseOddsParser.create(Sports.FOOTBALL.value, odds_type)
+        parser = BaseOddsParser.create(Sports.FOOTBALL.value, odds_type, registry=self._get_registry())
 
         if parser is None:
             self.logger.warning(f"No parser implemented for odds type: '{odds_type}'")

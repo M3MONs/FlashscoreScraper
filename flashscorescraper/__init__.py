@@ -6,10 +6,10 @@ from scraper.scraper_factory import ScraperFactory
 from utils.detect_sport import detect_sport_from_url
 
 
-def _resolve_sport(event_url: str, sport: str | None) -> str:
+def _resolve_sport(event_url: str, sport: str | None, *, registry: Any = None) -> str:
     if sport is not None:
         return sport
-    return detect_sport_from_url(event_url)
+    return detect_sport_from_url(event_url, registry=registry)
 
 
 def scrape_odds(
@@ -75,8 +75,10 @@ def scrape_module(
     from modules import get_registry
 
     registry = get_registry(modules_dir)
-    resolved_sport = _resolve_sport(url, sport)
-    with ScraperFactory.create_scraper(engine_type=engine, sport_type=resolved_sport, timeout=timeout) as scraper:
+    resolved_sport = _resolve_sport(url, sport, registry=registry)
+    with ScraperFactory.create_scraper(
+        engine_type=engine, sport_type=resolved_sport, timeout=timeout, registry=registry
+    ) as scraper:
         return scraper.fetch_and_parse_module(module_id=module_id, url=url, params=params, registry=registry)
 
 

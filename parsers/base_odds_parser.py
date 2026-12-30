@@ -8,6 +8,115 @@ from models.odds_filter import OddsFilter
 from models.odds_parser_row import OddsParserRow, OddsParserRowData
 
 
+@dataclass(frozen=True)
+class OddsFetchTarget:
+    url: str
+    wait_for_selector: str | None = None
+
+
+def _normalize_odds_subpath(url_path: str) -> str:
+    cleaned = url_path.strip().strip("/")
+    if cleaned.startswith("odds/"):
+        return cleaned[len("odds/") :]
+    return cleaned
+
+
+def match_custom_odds_module(sport_type: str, odds_type: str, *, registry: Any = None) -> Any | None:
+    """Finds a custom ModuleKind.ODDS module matching an exact slug, url_path suffix, or root slug."""
+    from modules import ModuleKind, get_registry
+
+    reg = registry if registry is not None else get_registry()
+    custom_mods = reg.get_custom_by_kind(sport_type, ModuleKind.ODDS)
+    if not custom_mods:
+        return None
+
+    clean_type = odds_type.strip().strip("/").lower()
+    root_segment = clean_type.split("/", 1)[0]
+
+    for mod in custom_mods:
+        if mod.module_id.lower() == clean_type:
+            return mod
+    for mod in custom_mods:
+        if mod.url_path and _normalize_odds_subpath(mod.url_path).lower() == clean_type:
+            return mod
+    for mod in custom_mods:
+        if mod.module_id.lower() == root_segment:
+            return mod
+    return None
+
+
+def _build_odds_target_url(event_url: str, odds_key: str, custom_mod: Any | None) -> str:
+    from utils.url_builder import FlashscoreUrlBuilder
+
+    if custom_mod is not None and custom_mod.url_path:
+        cleaned = custom_mod.url_path.strip()
+        if cleaned.lstrip("/").startswith("odds/"):
+            return FlashscoreUrlBuilder.build_odds_url(event_url, _normalize_odds_subpath(cleaned))
+        return FlashscoreUrlBuilder.build_event_info_url(event_url, cleaned)
+    return FlashscoreUrlBuilder.build_odds_url(event_url, odds_key.lower())
+
+
+def resolve_odds_targets(
+    sport_type: str,
+    event_url: str,
+    requested_odds: list[str],
+    *,
+    registry: Any = None,
+    discovered_types: list[str] | None = None,
+) -> dict[str, OddsFetchTarget]:
+    """Resolves odds keys to fetch URLs and wait selectors, combining built-in enums with custom ODDS modules."""
+    from models.odds.odds_factory import get_odds_enum
+    from modules import ModuleKind, get_registry
+    from utils.url_builder import FlashscoreUrlBuilder
+
+    reg = registry if registry is not None else get_registry()
+    custom_mods = reg.get_custom_by_kind(sport_type, ModuleKind.ODDS)
+
+    try:
+        all_odds = list(get_odds_enum(sport_type))
+    except ValueError:
+        keys = list(requested_odds) if requested_odds else list(discovered_types or [])
+        targets: dict[str, OddsFetchTarget] = {}
+        for ot in keys:
+            custom_mod = match_custom_odds_module(sport_type, ot, registry=reg)
+            if requested_odds and custom_mod is not None:
+                url = _build_odds_target_url(event_url, ot, custom_mod)
+            else:
+                url = FlashscoreUrlBuilder.build_odds_url(event_url, ot)
+            targets[ot] = OddsFetchTarget(
+                url=url,
+                wait_for_selector=custom_mod.wait_for_selector if custom_mod is not None else None,
+            )
+        return targets
+
+    available: dict[str, OddsFetchTarget] = {
+        o.value: OddsFetchTarget(url=FlashscoreUrlBuilder.build_odds_url(event_url, o.value.lower()))
+        for o in all_odds
+    }
+    for mod in custom_mods:
+        if mod.module_id not in available:
+            available[mod.module_id] = OddsFetchTarget(
+                url=_build_odds_target_url(event_url, mod.module_id, mod),
+                wait_for_selector=mod.wait_for_selector,
+            )
+
+    if not requested_odds:
+        return available
+
+    selected: dict[str, OddsFetchTarget] = {}
+    for req in requested_odds:
+        if req in available:
+            selected[req] = available[req]
+        else:
+            custom_mod = match_custom_odds_module(sport_type, req, registry=reg)
+            if custom_mod is not None:
+                selected[req] = OddsFetchTarget(
+                    url=_build_odds_target_url(event_url, req, custom_mod),
+                    wait_for_selector=custom_mod.wait_for_selector,
+                )
+    return selected
+
+
 @dataclass
 class BookmakerInfo:
     id: str | None
@@ -88,25 +197,29 @@ class BaseOddsParser(ABC):
         pass
 
     @classmethod
-    def create(cls, sport_type: str, odds_type: str) -> "BaseOddsParser":
+    def create(cls, sport_type: str, odds_type: str, *, registry: Any = None) -> "BaseOddsParser":
         """Factory method to create an instance of the appropriate parser based on sport and odds type."""
         parser_class = cls._get_parser_class(sport_type, odds_type)
         if parser_class:
             return parser_class()
 
-        custom_adapter = cls._create_custom_module_parser(sport_type, odds_type)
+        custom_adapter = cls._create_custom_module_parser(sport_type, odds_type, registry=registry)
         if custom_adapter is not None:
             return custom_adapter
 
         return cls._create_default_parser(sport_type, odds_type)
 
     @classmethod
-    def _create_custom_module_parser(cls, sport_type: str, odds_type: str) -> "BaseOddsParser | None":
-        from modules import ModuleKind, get_registry
-
-        for mod in get_registry().get_custom_by_kind(sport_type, ModuleKind.ODDS):
-            if mod.module_id == odds_type:
-                return _CustomOddsModuleAdapter(sport_type, odds_type, mod)
+    def _create_custom_module_parser(
+        cls,
+        sport_type: str,
+        odds_type: str,
+        *,
+        registry: Any = None,
+    ) -> "BaseOddsParser | None":
+        mod = match_custom_odds_module(sport_type, odds_type, registry=registry)
+        if mod is not None:
+            return _CustomOddsModuleAdapter(sport_type, odds_type, mod)
         return None
 
     @classmethod
@@ -241,19 +354,23 @@ class _CustomOddsModuleAdapter(BaseOddsParser):
 
     def parse(self, url: str, data: Any, odds_filter: OddsFilter | None = None) -> list[OddsParserRow]:
         from modules.base import ParseContext
+        from modules.subprocess_module import SubprocessSportModule
 
-        soup = BeautifulSoup(data, "html.parser")
         params: dict[str, Any] = {}
         if odds_filter and odds_filter.bookmakers:
             params["bookmakers"] = list(odds_filter.bookmakers)
-        raw = self._module.parse(soup, ParseContext(sport=self.sport_type, url=url, params=params))
+        ctx = ParseContext(sport=self.sport_type, url=url, params=params)
+        if isinstance(self._module, SubprocessSportModule):
+            raw = self._module.parse_html(str(data), ctx)
+        else:
+            raw = self._module.parse(BeautifulSoup(data, "html.parser"), ctx)
         if not raw:
             return []
-        bookmaker_filter = set(odds_filter.bookmakers) if odds_filter and odds_filter.bookmakers else None
+        bookmaker_filter = {str(b) for b in odds_filter.bookmakers} if odds_filter and odds_filter.bookmakers else None
         rows: list[OddsParserRow] = []
         for item in raw:
             row = self._coerce_row(item)
-            if bookmaker_filter is not None and row.bookmaker_id not in bookmaker_filter:
+            if bookmaker_filter is not None and (row.bookmaker_id is None or str(row.bookmaker_id) not in bookmaker_filter):
                 continue
             rows.append(row)
         return rows
@@ -261,13 +378,21 @@ class _CustomOddsModuleAdapter(BaseOddsParser):
     @staticmethod
     def _coerce_row(item: Any) -> OddsParserRow:
         if isinstance(item, OddsParserRow):
+            if item.bookmaker_id is not None and not isinstance(item.bookmaker_id, str):
+                return OddsParserRow(
+                    bookmaker_id=str(item.bookmaker_id),
+                    bookmaker_name=item.bookmaker_name,
+                    bookmaker_link=item.bookmaker_link,
+                    odds_values=item.odds_values,
+                )
             return item
         odds_values = [
             v if isinstance(v, OddsParserRowData) else OddsParserRowData(value=str(v["value"]), type=str(v["type"]), odds=str(v["odds"]))
             for v in item.get("odds_values", [])
         ]
+        raw_bk_id = item.get("bookmaker_id")
         return OddsParserRow(
-            bookmaker_id=item.get("bookmaker_id"),
+            bookmaker_id=str(raw_bk_id) if raw_bk_id is not None else None,
             bookmaker_name=str(item.get("bookmaker_name", "Unknown")),
             bookmaker_link=item.get("bookmaker_link"),
             odds_values=odds_values,

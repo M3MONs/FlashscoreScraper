@@ -12,7 +12,8 @@ from models.league_match import LeagueMatch
 from models.odds.odds_factory import get_odds_enum
 from models.odds_filter import OddsFilter
 from models.odds_result import OddsResult
-from modules import ModuleRegistry, ParseContext, TargetType, get_registry
+from modules import ModuleKind, ModuleRegistry, ParseContext, SubprocessSportModule, TargetType, get_registry
+from parsers.base_odds_parser import OddsFetchTarget, resolve_odds_targets
 from parsers.base_parser import BaseParser
 from stats import get_stats_parser
 from stats.base_stats_parser import BaseStatsParser
@@ -20,11 +21,15 @@ from utils.url_builder import LEAGUE_SECTIONS, FlashscoreUrlBuilder
 
 
 class ScraperService:
-    def __init__(self, engine: BaseEngine, parser: BaseParser) -> None:
+    def __init__(self, engine: BaseEngine, parser: BaseParser, *, registry: ModuleRegistry | None = None) -> None:
         self.logger = logging.getLogger(self.__class__.__name__)
         self.engine = engine
         self.parser = parser
+        self.registry = registry
         self._event_url = None
+
+    def _get_registry(self) -> ModuleRegistry:
+        return self.registry if self.registry is not None else get_registry()
 
     def __enter__(self) -> Self:
         return self
@@ -83,14 +88,29 @@ class ScraperService:
         """Fetches the odds pages and parses the odds data for the specified event URL and odds filter."""
         url = self._resolve_event_url(event_url)
         odds_filter = odds_filter or OddsFilter()
-        odds_urls = self._get_odds_urls_safely(url, odds_filter.odds)
-        fetched_odds = self._fetch_odds(odds_urls, odds_filter)
+        odds_targets = self._get_odds_targets_safely(url, odds_filter.odds)
+        fetched_odds = self._fetch_odds(odds_targets, odds_filter)
         return FetchOddsResponse(event_url=url, odds=fetched_odds)
 
     def fetch_and_parse_event(self, event_url: str | None = None) -> dict[str, Any]:
         """Fetches the event page and parses the main event data."""
         url = self._resolve_event_url(event_url)
-        event = self._fetch_and_parse_generic(url, self.parser.parse_event)
+        fetch_url = url
+        wait_sel: str | None = None
+        load_more_sel: str | None = None
+        if type(self.parser) is BaseParser:
+            custom_event = self._get_registry().get_by_kind(self.parser.sport_type, ModuleKind.EVENT)
+            if custom_event is not None:
+                if custom_event.url_path:
+                    fetch_url = FlashscoreUrlBuilder.build_event_info_url(url, custom_event.url_path)
+                wait_sel = custom_event.wait_for_selector
+                load_more_sel = custom_event.load_more_selector
+        try:
+            page_content = self.engine.get_page(fetch_url, wait_sel, load_more_sel)
+            event = self.parser.parse_event(fetch_url, page_content)
+        except Exception as e:
+            self.logger.error(f"Failed to fetch and parse data from {fetch_url}: {e}", exc_info=True)
+            event = {"error": str(e), "url": fetch_url}
         if "error" not in event:
             event = {"event_url": url, **event}
         return event
@@ -98,7 +118,7 @@ class ScraperService:
     def fetch_and_parse_event_with_stats(self, event_url: str | None = None) -> dict[str, Any]:
         """Fetches the main event data and adds match statistics under the 'stats' key."""
         url = self._resolve_event_url(event_url)
-        stats_parser = get_stats_parser(self.parser.sport_type)
+        stats_parser = get_stats_parser(self.parser.sport_type, registry=self._get_registry())
         event = self.fetch_and_parse_event(url)
 
         if "error" not in event:
@@ -108,12 +128,13 @@ class ScraperService:
 
     def fetch_and_parse_league(self, league_url: str) -> dict[str, Any]:
         """Fetches the league results and fixtures pages and returns all matches (finished and scheduled) in one list."""
-        league_parser = get_league_parser(self.parser.sport_type)
+        league_parser = get_league_parser(self.parser.sport_type, registry=self._get_registry())
         sport = self.parser.sport_type
+        sections = getattr(league_parser, "sections", LEAGUE_SECTIONS) or LEAGUE_SECTIONS
         matches: dict[str, LeagueMatch] = {}
         errors: list[str] = []
 
-        for section in LEAGUE_SECTIONS:
+        for section in sections:
             url = FlashscoreUrlBuilder.build_league_url(sport, league_url, section)
             try:
                 page_content = self.engine.get_page(url, league_parser.match_selector, league_parser.load_more_selector)
@@ -122,10 +143,10 @@ class ScraperService:
                 self.logger.warning(f"Failed to fetch league page {url}: {e}", exc_info=True)
                 errors.append(url)
                 continue
-            for match in league_parser.parse(page_content):
+            for match in league_parser.parse(page_content, url):
                 matches.setdefault(match.event_url, match)
 
-        if len(errors) == len(LEAGUE_SECTIONS):
+        if len(errors) == len(sections):
             return {"error": f"Failed to fetch league pages for {league_url}", "url": errors[0]}
 
         return {"league_url": league_url, "matches": list(matches.values())}
@@ -139,7 +160,7 @@ class ScraperService:
             # Playwright times out on wait_for_selector when the event has no stats (e.g. not started yet)
             self.logger.debug(f"Failed to fetch stats page {stats_url}: {e}", exc_info=True)
             raise ValueError(f"No stats available for {event_url}") from e
-        return stats_parser.parse(page_content)
+        return stats_parser.parse(page_content, stats_url)
 
     def fetch_and_parse_event_info(self, event_url: str | None = None) -> dict[str, Any]:
         """Fetches the event page, detects available event info types, and parses each type of event info."""
@@ -161,10 +182,15 @@ class ScraperService:
     ) -> dict[str, Any]:
         """Executes any built-in or agent-authored sport module registered in ModuleRegistry."""
         target_url = self._resolve_event_url(url)
-        reg = registry or get_registry()
+        reg = registry if registry is not None else self._get_registry()
         sport = self.parser.sport_type
         module = reg.get(sport, module_id)
         ctx_params = params or {}
+
+        def _invoke(html_content: str, ctx: ParseContext) -> Any:
+            if isinstance(module, SubprocessSportModule):
+                return module.parse_html(html_content, ctx)
+            return module.parse(BeautifulSoup(html_content, "html.parser"), ctx)
 
         if module.target == TargetType.LEAGUE:
             sections = module.sections or LEAGUE_SECTIONS
@@ -178,7 +204,7 @@ class ScraperService:
                     self.logger.warning("Failed to fetch section %s for module '%s/%s': %s", section_url, sport, module_id, exc)
                     errors.append(section_url)
                     continue
-                parsed = module.parse(BeautifulSoup(html, "html.parser"), ParseContext(sport=sport, url=section_url, params=ctx_params))
+                parsed = _invoke(html, ParseContext(sport=sport, url=section_url, params=ctx_params))
                 if isinstance(parsed, list):
                     combined.extend(parsed)
                 elif parsed is not None:
@@ -193,7 +219,7 @@ class ScraperService:
             fetch_url = target_url
 
         html = self.engine.get_page(fetch_url, module.wait_for_selector, module.load_more_selector)
-        parsed = module.parse(BeautifulSoup(html, "html.parser"), ParseContext(sport=sport, url=fetch_url, params=ctx_params))
+        parsed = _invoke(html, ParseContext(sport=sport, url=fetch_url, params=ctx_params))
         return {"sport": sport, "module_id": module_id, "url": fetch_url, "data": parsed}
 
     def _fetch_and_parse_generic(self, event_url: str | None, parse_func) -> dict[str, Any]:
@@ -207,49 +233,47 @@ class ScraperService:
             self.logger.error(f"Failed to fetch and parse data from {url}: {e}", exc_info=True)
             return {"error": str(e), "url": url}
 
-    def _get_odds_urls_safely(self, event_url: str, odds: list[str]) -> dict[str, str]:
-        """Securely get odds URLs, handling any exceptions that may occur."""
+    def _get_odds_targets_safely(self, event_url: str, odds: list[str]) -> dict[str, OddsFetchTarget]:
+        """Securely resolves odds targets, combining built-in enums with custom ODDS modules."""
         try:
-            all_odds = list(get_odds_enum(self.parser.sport_type))
-            filtered_odds = [o for o in all_odds if o.value in set(odds)] if odds else all_odds
-
-            if not filtered_odds:
+            discovered: list[str] | None = None
+            if not odds:
+                try:
+                    get_odds_enum(self.parser.sport_type)
+                except ValueError:
+                    landing_url = FlashscoreUrlBuilder.build_odds_url(event_url, "")
+                    self.logger.info(f"Discovering odds types from {landing_url}")
+                    page = self._fetch_page(landing_url)
+                    discovered = self.parser.discover_odds_types(page)
+            targets = resolve_odds_targets(
+                self.parser.sport_type,
+                event_url,
+                odds,
+                registry=self._get_registry(),
+                discovered_types=discovered,
+            )
+            if not targets and odds:
                 self.logger.warning(f"No valid odds types found for filter: {odds}")
-                return {}
-
-            return {odd_type.value: FlashscoreUrlBuilder.build_odds_url(event_url, odd_type.value.lower()) for odd_type in filtered_odds}
-        except ValueError:
-            return self._discover_odds_urls(event_url, odds)
+            return targets
         except Exception as e:
             self.logger.error(f"Failed to get odds URLs for {event_url}: {e}", exc_info=True)
             return {}
 
-    def _discover_odds_urls(self, event_url: str, odds: list[str]) -> dict[str, str]:
-        """Fallback method to discover odds URLs by parsing the landing page when no odds enum is available."""
-        if odds:
-            self.logger.info(f"No odds enum for sport '{self.parser.sport_type}', using user-specified types: {odds}")
-            return {ot: FlashscoreUrlBuilder.build_odds_url(event_url, ot) for ot in odds}
+    def _get_odds_urls_safely(self, event_url: str, odds: list[str]) -> dict[str, str]:
+        return {key: target.url for key, target in self._get_odds_targets_safely(event_url, odds).items()}
 
-        try:
-            landing_url = FlashscoreUrlBuilder.build_odds_url(event_url, "")
-            self.logger.info(f"Discovering odds types from {landing_url}")
-            page = self._fetch_page(landing_url)
-            discovered = self.parser.discover_odds_types(page)
-
-            if not discovered:
-                self.logger.warning(f"No odds types discovered for sport '{self.parser.sport_type}'")
-                return {}
-            
-            self.logger.info(f"Discovered odds types: {discovered}")
-            return {ot: FlashscoreUrlBuilder.build_odds_url(event_url, ot) for ot in discovered}
-        except Exception as e:
-            self.logger.warning(f"Failed to discover odds types: {e}", exc_info=True)
-            return {}
-
-    def _fetch_odds(self, odds_urls: dict[str, str], odds_filter: OddsFilter) -> list[OddsResult]:
+    def _fetch_odds(self, odds_targets: dict[str, OddsFetchTarget], odds_filter: OddsFilter) -> list[OddsResult]:
         """Fetch odds for each odds type, handling exceptions for each individual fetch."""
-        pages = self._fetch_pages(odds_urls)
-        return [self._parse_single_odds(odds_type, odds_url, pages.get(odds_type, ""), odds_filter) for odds_type, odds_url in odds_urls.items()]
+        odds_urls = {key: target.url for key, target in odds_targets.items()}
+        wait_selectors = {key: target.wait_for_selector for key, target in odds_targets.items()}
+        if any(wait_selectors.values()):
+            pages = self.engine.get_pages(odds_urls, wait_selectors)
+        else:
+            pages = self._fetch_pages(odds_urls)
+        return [
+            self._parse_single_odds(odds_type, target.url, pages.get(odds_type, ""), odds_filter)
+            for odds_type, target in odds_targets.items()
+        ]
 
     def _parse_single_odds(self, odds_type: str, odds_url: str, page_content: str, odds_filter: OddsFilter) -> OddsResult:
         """Parse odds from already-fetched page content."""

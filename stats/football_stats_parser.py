@@ -12,7 +12,7 @@ class FootballStatsParser(BaseStatsParser):
     def __init__(self) -> None:
         self.logger = logging.getLogger(self.__class__.__name__)
 
-    def parse(self, data: str) -> dict[str, list[dict[str, str]]]:
+    def parse(self, data: str, url: str = "") -> dict[str, list[dict[str, str]]]:
         """Returns stats rows grouped by section header, e.g. {"Top stats": [{"category", "home", "away"}]}."""
         soup = BeautifulSoup(data, "html.parser")
         stats = {}

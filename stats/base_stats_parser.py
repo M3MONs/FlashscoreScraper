@@ -9,5 +9,5 @@ class BaseStatsParser(ABC):
     wait_for_selector: str | None = None
 
     @abstractmethod
-    def parse(self, data: str) -> dict[str, Any]:
+    def parse(self, data: str, url: str = "") -> dict[str, Any]:
         """Parses the statistics page, raises ValueError when no stats are present."""

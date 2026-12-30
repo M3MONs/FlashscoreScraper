@@ -8,16 +8,16 @@ from utils.detect_sport import detect_sport_from_url
 from utils.json_formatter import JsonFormatter
 
 
-def scrape_cmd(event_url: str, sport: str | None, engine: str, timeout: int, fetch_func) -> None:
+def scrape_cmd(event_url: str, sport: str | None, engine: str, timeout: int, fetch_func, *, registry=None) -> None:
     """Common function for scraping commands with error handling"""
     if sport is None:
         try:
-            sport = detect_sport_from_url(event_url)
+            sport = detect_sport_from_url(event_url, registry=registry)
         except ValueError as e:
             print(JsonFormatter.to_json({"error": str(e), "url": event_url}))
             return
 
-    with ScraperFactory.create_scraper(engine_type=engine, sport_type=sport, timeout=timeout) as scraper:
+    with ScraperFactory.create_scraper(engine_type=engine, sport_type=sport, timeout=timeout, registry=registry) as scraper:
         scraper.event_url = event_url
         data = fetch_func(scraper)
         print(JsonFormatter.to_json(data))
@@ -74,7 +74,14 @@ def run_module_cmd(
     """CLI interface for running any built-in or custom sport module."""
     registry = get_registry(modules_dir)
     try:
-        scrape_cmd(url, sport, engine, timeout, lambda scraper: scraper.fetch_and_parse_module(module_id, url, registry=registry))
+        scrape_cmd(
+            url,
+            sport,
+            engine,
+            timeout,
+            lambda scraper: scraper.fetch_and_parse_module(module_id, url, registry=registry),
+            registry=registry,
+        )
     except (KeyError, ValueError, RuntimeError) as e:
         print(JsonFormatter.to_json({"error": str(e), "url": url, "module_id": module_id}))
 

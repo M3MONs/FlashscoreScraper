@@ -20,24 +20,29 @@ class _CustomStatsParserAdapter(BaseStatsParser):
         self.url_path = module.url_path or "summary/stats/"
         self.wait_for_selector = module.wait_for_selector
 
-    def parse(self, data: str) -> dict[str, Any]:
+    def parse(self, data: str, url: str = "") -> dict[str, Any]:
         from modules.base import ParseContext
+        from modules.subprocess_module import SubprocessSportModule
 
-        soup = BeautifulSoup(data, "html.parser")
-        result = self._module.parse(soup, ParseContext(sport=self._sport_type, url=""))
+        ctx = ParseContext(sport=self._sport_type, url=url)
+        if isinstance(self._module, SubprocessSportModule):
+            result = self._module.parse_html(data, ctx)
+        else:
+            result = self._module.parse(BeautifulSoup(data, "html.parser"), ctx)
         if not result:
             raise ValueError("No stats available")
         return result
 
 
-def get_stats_parser(sport_type: str) -> BaseStatsParser:
+def get_stats_parser(sport_type: str, *, registry: Any = None) -> BaseStatsParser:
     """Returns the stats parser for the given sport, raises ValueError when the sport has no stats support."""
     if sport_type in _STATS_PARSERS:
         return _STATS_PARSERS[sport_type]()
 
     from modules import ModuleKind, get_registry
 
-    custom = get_registry().get_by_kind(sport_type, ModuleKind.STATS)
+    reg = registry if registry is not None else get_registry()
+    custom = reg.get_by_kind(sport_type, ModuleKind.STATS)
     if custom is not None:
         return _CustomStatsParserAdapter(sport_type, custom)
 
