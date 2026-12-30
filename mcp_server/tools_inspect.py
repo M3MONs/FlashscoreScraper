@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import ToolAnnotations
 
+from mcp_server.browser_session import validate_http_url
 from utils.url_builder import FlashscoreUrlBuilder
 
 if TYPE_CHECKING:
@@ -49,7 +50,9 @@ def register_inspect_tools(server: MCPServer) -> None:
         timeout: int = 15,
     ) -> dict[str, Any]:
         state: AppState = ctx.request_context.lifespan_context
+        validate_http_url(url)
         target_url = FlashscoreUrlBuilder.build_event_info_url(url, url_path) if url_path else url
+        validate_http_url(target_url)
         html = await state.fetcher.fetch_page(
             target_url,
             wait_for_selector=wait_for_selector,

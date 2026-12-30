@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import ToolAnnotations
 
+from mcp_server.browser_session import validate_http_url
 from modules.base import ModuleKind
 
 if TYPE_CHECKING:
@@ -44,6 +45,7 @@ def register_author_tools(server: MCPServer) -> None:
             html = snapshot.html
             sample_url = sample_url or snapshot.url
         elif url is not None:
+            validate_http_url(url)
             html = await state.fetcher.fetch_page(url, wait_for_selector=wait_for_selector, timeout=timeout)
 
         result = state.registry.validator.dry_run(

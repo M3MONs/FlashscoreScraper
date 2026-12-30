@@ -4,11 +4,20 @@ import asyncio
 from collections.abc import Coroutine
 import logging
 from typing import Any, Protocol
+from urllib.parse import urlparse
 
 from playwright.async_api import Browser, BrowserContext, Page, Playwright
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 logger = logging.getLogger(__name__)
+
+
+def validate_http_url(url: str) -> str:
+    """Rejects non-http(s) URLs (such as file://, data:, javascript:) before browser navigation."""
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"Unsupported URL '{url}': only http and https URLs are allowed")
+    return url
 
 
 class PageFetcher(Protocol):
@@ -49,9 +58,26 @@ class AsyncPlaywrightSession:
             self._init_lock = asyncio.Lock()
         return self._semaphore, self._init_lock
 
+    async def _reset_browser_locked(self) -> None:
+        if self._browser is not None:
+            try:
+                await self._browser.close()
+            except Exception:
+                pass
+            self._browser = None
+        if self._playwright is not None:
+            try:
+                await self._playwright.stop()
+            except Exception:
+                pass
+            self._playwright = None
+
     async def _init_browser(self) -> Browser:
         _, lock = self._ensure_primitives()
         async with lock:
+            if self._browser is not None and not self._browser.is_connected():
+                logger.warning("Playwright Chromium browser disconnected; relaunching")
+                await self._reset_browser_locked()
             if self._browser is None:
                 from playwright.async_api import async_playwright
 
@@ -78,6 +104,7 @@ class AsyncPlaywrightSession:
         load_more_selector: str | None = None,
         timeout: int = 15,
     ) -> str:
+        validate_http_url(url)
         semaphore, _ = self._ensure_primitives()
         async with semaphore:
             browser = await self._init_browser()
@@ -97,7 +124,7 @@ class AsyncPlaywrightSession:
                 await page.goto(url, wait_until=wait_until, timeout=timeout * 1000)
                 if wait_for_selector:
                     await page.wait_for_selector(wait_for_selector, timeout=timeout * 1000)
-                if load_more_selector and wait_for_selector:
+                if load_more_selector:
                     await self._click_load_more(page, load_more_selector, wait_for_selector, timeout)
                 return await page.content()
 
@@ -113,21 +140,42 @@ class AsyncPlaywrightSession:
                 except Exception:
                     pass
 
-    async def _click_load_more(self, page: Page, load_more_selector: str, item_selector: str, timeout: int) -> None:
+    async def _click_load_more(
+        self,
+        page: Page,
+        load_more_selector: str,
+        item_selector: str | None,
+        timeout: int,
+    ) -> None:
         for _ in range(self._MAX_LOAD_MORE_CLICKS):
             button = page.locator(load_more_selector).first
             if not await button.is_visible():
                 return
-            items_before = await page.locator(item_selector).count()
-            await button.click(timeout=timeout * 1000)
-            try:
-                await page.wait_for_function(
-                    "([selector, count]) => document.querySelectorAll(selector).length > count",
-                    arg=[item_selector, items_before],
-                    timeout=timeout * 1000,
-                )
-            except PlaywrightTimeoutError:
-                return
+            if item_selector:
+                items_before = await page.locator(item_selector).count()
+                await button.click(timeout=timeout * 1000)
+                try:
+                    await page.wait_for_function(
+                        "([selector, count]) => document.querySelectorAll(selector).length > count",
+                        arg=[item_selector, items_before],
+                        timeout=timeout * 1000,
+                    )
+                except PlaywrightTimeoutError:
+                    return
+            else:
+                html_len_before = await page.evaluate("() => document.body ? document.body.innerHTML.length : 0")
+                await button.click(timeout=timeout * 1000)
+                try:
+                    await page.wait_for_function(
+                        "([selector, prevLen]) => { const el = document.querySelector(selector); "
+                        "const hidden = !el || el.offsetParent === null; "
+                        "const changed = (document.body ? document.body.innerHTML.length : 0) !== prevLen; "
+                        "return changed || hidden; }",
+                        arg=[load_more_selector, html_len_before],
+                        timeout=timeout * 1000,
+                    )
+                except PlaywrightTimeoutError:
+                    return
 
     async def fetch_pages(
         self,
