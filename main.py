@@ -2,6 +2,7 @@ import argparse
 import logging
 
 from models.odds_filter import OddsFilter
+from modules import get_registry
 from scraper.scraper_factory import ScraperFactory
 from utils.detect_sport import detect_sport_from_url
 from utils.json_formatter import JsonFormatter
@@ -49,6 +50,47 @@ def scrape_league_cmd(league_url: str, sport: str | None = None, engine: str = "
         print(JsonFormatter.to_json({"error": str(e), "url": league_url}))
 
 
+def list_modules_cmd(sport: str | None = None, modules_dir: str | None = None) -> None:
+    """CLI interface for listing registered sport modules."""
+    registry = get_registry(modules_dir)
+    print(
+        JsonFormatter.to_json(
+            {
+                "sports": registry.list_sports(),
+                "modules": [meta.to_dict() for meta in registry.list_modules(sport=sport)],
+            }
+        )
+    )
+
+
+def run_module_cmd(
+    url: str,
+    module_id: str,
+    sport: str | None = None,
+    engine: str = "playwright",
+    timeout: int = 10,
+    modules_dir: str | None = None,
+) -> None:
+    """CLI interface for running any built-in or custom sport module."""
+    registry = get_registry(modules_dir)
+    try:
+        scrape_cmd(url, sport, engine, timeout, lambda scraper: scraper.fetch_and_parse_module(module_id, url, registry=registry))
+    except (KeyError, ValueError, RuntimeError) as e:
+        print(JsonFormatter.to_json({"error": str(e), "url": url, "module_id": module_id}))
+
+
+def run_mcp_cmd(
+    transport: str = "stdio",
+    host: str = "127.0.0.1",
+    port: int = 8000,
+    modules_dir: str | None = None,
+) -> None:
+    """CLI interface for starting the FlashscoreScraper MCP server."""
+    from mcp_server.server import run_server
+
+    run_server(transport=transport, host=host, port=port, modules_dir=modules_dir)
+
+
 def add_common_arguments(parser: argparse.ArgumentParser) -> None:
     """Add common arguments to a subparser"""
     parser.add_argument("url", help="URL Flashscore")
@@ -84,16 +126,49 @@ def main() -> None:
     league_parser = subparsers.add_parser("league", help="List finished and upcoming matches of a league")
     add_common_arguments(league_parser)
 
+    module_parser = subparsers.add_parser("module", help="List or run registered sport modules")
+    module_sub = module_parser.add_subparsers(dest="module_command", help="Module actions")
+
+    module_list = module_sub.add_parser("list", help="List available sports and modules")
+    module_list.add_argument("--sport", default=None, help="Filter by sport slug")
+    module_list.add_argument("--modules-dir", default=None, help="Custom modules directory")
+
+    module_run = module_sub.add_parser("run", help="Run a built-in or custom sport module")
+    module_run.add_argument("module_id", help="Module identifier to execute")
+    add_common_arguments(module_run)
+    module_run.add_argument("--modules-dir", default=None, help="Custom modules directory")
+
+    mcp_parser = subparsers.add_parser("mcp", help="Run the FlashscoreScraper MCP server")
+    mcp_parser.add_argument(
+        "--transport",
+        choices=["stdio", "streamable-http"],
+        default="stdio",
+        help="MCP transport protocol (default: stdio)",
+    )
+    mcp_parser.add_argument("--host", default="127.0.0.1", help="Bind host for streamable-http transport")
+    mcp_parser.add_argument("--port", type=int, default=8000, help="Bind port for streamable-http transport")
+    mcp_parser.add_argument("--modules-dir", default=None, help="Custom modules directory")
+
     args = parser.parse_args()
 
     log_level = logging.DEBUG if args.verbose else logging.INFO
     logging.basicConfig(level=log_level, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", handlers=[logging.StreamHandler()])
+
+    if args.command == "module":
+        if args.module_command == "list":
+            list_modules_cmd(args.sport, args.modules_dir)
+        elif args.module_command == "run":
+            run_module_cmd(args.url, args.module_id, args.sport, args.engine, args.timeout, args.modules_dir)
+        else:
+            module_parser.print_help()
+        return
 
     command_dispatch = {
         "odds": lambda: scrape_odds_cmd(args.url, args.sport, args.engine, args.timeout, OddsFilter(odds=args.odds, bookmakers=args.bookmakers)),
         "event": lambda: scrape_event_cmd(args.url, args.sport, args.engine, args.timeout, args.with_stats),
         "event-info": lambda: scrape_event_info_cmd(args.url, args.sport, args.engine, args.timeout),
         "league": lambda: scrape_league_cmd(args.url, args.sport, args.engine, args.timeout),
+        "mcp": lambda: run_mcp_cmd(args.transport, args.host, args.port, args.modules_dir),
     }
 
     if args.command in command_dispatch:

@@ -93,7 +93,21 @@ class BaseOddsParser(ABC):
         parser_class = cls._get_parser_class(sport_type, odds_type)
         if parser_class:
             return parser_class()
+
+        custom_adapter = cls._create_custom_module_parser(sport_type, odds_type)
+        if custom_adapter is not None:
+            return custom_adapter
+
         return cls._create_default_parser(sport_type, odds_type)
+
+    @classmethod
+    def _create_custom_module_parser(cls, sport_type: str, odds_type: str) -> "BaseOddsParser | None":
+        from modules import ModuleKind, get_registry
+
+        for mod in get_registry().get_custom_by_kind(sport_type, ModuleKind.ODDS):
+            if mod.module_id == odds_type:
+                return _CustomOddsModuleAdapter(sport_type, odds_type, mod)
+        return None
 
     @classmethod
     def _get_parser_class(cls, sport_type: str, odds_type: str) -> Type["BaseOddsParser"] | None:
@@ -211,3 +225,53 @@ class DefaultOddsParser(BaseOddsParser):
             type_ = headers[i] if i < len(headers) else f"col_{i}"
             odds_data.append(OddsParserRowData(value=value, type=type_, odds=odds))
         return odds_data
+
+
+class _CustomOddsModuleAdapter(BaseOddsParser):
+    """Bridges an agent-authored ModuleKind.ODDS BaseSportModule into BaseOddsParser."""
+
+    sport_type = ""
+    odds_type = ""
+
+    def __init__(self, sport_type: str, odds_type: str, module: Any) -> None:
+        self.sport_type = sport_type
+        self.odds_type = odds_type
+        self._module = module
+        self.logger = logging.getLogger(f"CustomOddsModule[{sport_type}/{odds_type}]")
+
+    def parse(self, url: str, data: Any, odds_filter: OddsFilter | None = None) -> list[OddsParserRow]:
+        from modules.base import ParseContext
+
+        soup = BeautifulSoup(data, "html.parser")
+        params: dict[str, Any] = {}
+        if odds_filter and odds_filter.bookmakers:
+            params["bookmakers"] = list(odds_filter.bookmakers)
+        raw = self._module.parse(soup, ParseContext(sport=self.sport_type, url=url, params=params))
+        if not raw:
+            return []
+        bookmaker_filter = set(odds_filter.bookmakers) if odds_filter and odds_filter.bookmakers else None
+        rows: list[OddsParserRow] = []
+        for item in raw:
+            row = self._coerce_row(item)
+            if bookmaker_filter is not None and row.bookmaker_id not in bookmaker_filter:
+                continue
+            rows.append(row)
+        return rows
+
+    @staticmethod
+    def _coerce_row(item: Any) -> OddsParserRow:
+        if isinstance(item, OddsParserRow):
+            return item
+        odds_values = [
+            v if isinstance(v, OddsParserRowData) else OddsParserRowData(value=str(v["value"]), type=str(v["type"]), odds=str(v["odds"]))
+            for v in item.get("odds_values", [])
+        ]
+        return OddsParserRow(
+            bookmaker_id=item.get("bookmaker_id"),
+            bookmaker_name=str(item.get("bookmaker_name", "Unknown")),
+            bookmaker_link=item.get("bookmaker_link"),
+            odds_values=odds_values,
+        )
+
+    def _parse_row(self, row: Tag, bookmaker: BookmakerInfo) -> OddsParserRow | None:
+        return None

@@ -7,15 +7,19 @@ requires-python = ">=3.13"
 dependencies = [
     "beautifulsoup4>=4.15.0",
     "curl-cffi>=0.18.0",
+    "mcp>=2.4.1",
     "playwright>=1.66.1",
 ]
+
+[project.scripts]
+flashscorescraper-mcp = "mcp_server.server:main"
 
 [build-system]
 requires = ["setuptools", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["flashscorescraper", "engines", "models", "parsers", "scraper", "stats", "league", "utils", "tests", "tests.fixtures", "tests.parsers", "tests.parsers.football"]
+packages = ["flashscorescraper", "engines", "models", "parsers", "scraper", "stats", "league", "utils", "modules", "mcp_server", "tests", "tests.fixtures", "tests.parsers", "tests.parsers.football"]
 
 [dependency-groups]
 dev = [

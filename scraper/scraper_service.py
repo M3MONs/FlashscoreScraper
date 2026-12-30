@@ -2,6 +2,8 @@ import logging
 from collections.abc import Sequence
 from typing import Any, Self
 
+from bs4 import BeautifulSoup
+
 from engines.base_engine import BaseEngine
 from league import get_league_parser
 from models.base_event_info import BaseEventInfo
@@ -10,6 +12,7 @@ from models.league_match import LeagueMatch
 from models.odds.odds_factory import get_odds_enum
 from models.odds_filter import OddsFilter
 from models.odds_result import OddsResult
+from modules import ModuleRegistry, ParseContext, TargetType, get_registry
 from parsers.base_parser import BaseParser
 from stats import get_stats_parser
 from stats.base_stats_parser import BaseStatsParser
@@ -148,6 +151,50 @@ class ScraperService:
             return {"event_url": url}
 
         return {"event_url": url, **self._fetch_and_parse_info_types(url, available_types)}
+
+    def fetch_and_parse_module(
+        self,
+        module_id: str,
+        url: str | None = None,
+        params: dict[str, Any] | None = None,
+        registry: ModuleRegistry | None = None,
+    ) -> dict[str, Any]:
+        """Executes any built-in or agent-authored sport module registered in ModuleRegistry."""
+        target_url = self._resolve_event_url(url)
+        reg = registry or get_registry()
+        sport = self.parser.sport_type
+        module = reg.get(sport, module_id)
+        ctx_params = params or {}
+
+        if module.target == TargetType.LEAGUE:
+            sections = module.sections or LEAGUE_SECTIONS
+            combined: list[Any] = []
+            errors: list[str] = []
+            for section in sections:
+                section_url = FlashscoreUrlBuilder.build_league_url(sport, target_url, section)
+                try:
+                    html = self.engine.get_page(section_url, module.wait_for_selector, module.load_more_selector)
+                except Exception as exc:
+                    self.logger.warning("Failed to fetch section %s for module '%s/%s': %s", section_url, sport, module_id, exc)
+                    errors.append(section_url)
+                    continue
+                parsed = module.parse(BeautifulSoup(html, "html.parser"), ParseContext(sport=sport, url=section_url, params=ctx_params))
+                if isinstance(parsed, list):
+                    combined.extend(parsed)
+                elif parsed is not None:
+                    combined.append(parsed)
+            if len(errors) == len(sections):
+                return {"error": f"Failed to fetch league sections for {target_url}", "url": errors[0]}
+            return {"sport": sport, "module_id": module_id, "url": target_url, "data": combined}
+
+        if module.target == TargetType.EVENT and module.url_path:
+            fetch_url = FlashscoreUrlBuilder.build_event_info_url(target_url, module.url_path)
+        else:
+            fetch_url = target_url
+
+        html = self.engine.get_page(fetch_url, module.wait_for_selector, module.load_more_selector)
+        parsed = module.parse(BeautifulSoup(html, "html.parser"), ParseContext(sport=sport, url=fetch_url, params=ctx_params))
+        return {"sport": sport, "module_id": module_id, "url": fetch_url, "data": parsed}
 
     def _fetch_and_parse_generic(self, event_url: str | None, parse_func) -> dict[str, Any]:
         """Common method for fetching and parsing with error handling"""

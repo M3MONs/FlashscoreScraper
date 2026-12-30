@@ -179,7 +179,49 @@ class MySportParser(BaseParser, sport_type="mysport"):
 
 ### Match statistics (`--with-stats`)
 
-Stats parsers live in the independent `stats/` package and are registered **manually** in `_STATS_PARSERS` in `stats/__init__.py` (no auto-discovery). To support a new sport, add `stats/<sport>_stats_parser.py` extending `BaseStatsParser` (`url_path`, `wait_for_selector`, `parse`) and add one entry to `_STATS_PARSERS`.
+Stats parsers live in the independent `stats/` package and are registered **manually** in `_STATS_PARSERS` in `stats/__init__.py` (no auto-discovery), with automatic fallback to custom `stats` modules registered via `ModuleRegistry` / MCP. To support a new sport in code, add `stats/<sport>_stats_parser.py` extending `BaseStatsParser` (`url_path`, `wait_for_selector`, `parse`) and add one entry to `_STATS_PARSERS`.
+
+## MCP Server & Custom Sport Modules
+
+FlashscoreScraper includes an MCP server (`mcp_server/`) and a unified `ModuleRegistry` (`modules/`) so AI agents can inspect Flashscore pages, author, validate (AST allowlist + isolated subprocess dry-run), save, and run custom Python modules (`BaseSportModule`) for sports or data views that are not yet built into the app.
+
+### Running the MCP Server
+
+```bash
+# stdio transport (default for MCP clients like Claude Code, Cursor, T3 Code)
+uv run flashscorescraper-mcp
+# or via main.py
+uv run main.py mcp
+
+# Streamable HTTP transport (local HTTP server)
+uv run flashscorescraper-mcp --transport streamable-http --host 127.0.0.1 --port 8000
+```
+
+Custom modules are stored by default in `./sport_modules/<sport>/<module_id>/` (override with `FLASHSCORE_MODULES_DIR` or `--modules-dir`).
+
+### MCP Tools & Resources
+
+- **Inspection**: `list_capabilities`, `fetch_page_snapshot`, `inspect_snapshot`
+- **Authoring**: `validate_and_test_module`, `save_module`, `get_module`, `delete_module`
+- **Execution**: `run_module`, `scrape_flashscore`
+- **Resources**: `flashscore://guide/authoring`, `flashscore://modules`, `flashscore://modules/{sport}/{module_id}`
+
+### Running Custom Modules from CLI or Python
+
+```bash
+# List all built-in and custom sport modules
+uv run main.py module list
+
+# Run any registered module (built-in or agent-created)
+uv run main.py module run <module_id> <url> [--sport <sport>]
+```
+
+```python
+from flashscorescraper import list_modules, scrape_module
+
+modules = list_modules(sport="tennis")
+result = scrape_module("https://www.flashscore.com/match/tennis/...", module_id="point_by_point")
+```
 
 ## Running Tests
 

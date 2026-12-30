@@ -61,3 +61,27 @@ def scrape_league(
     sport = _resolve_sport(league_url, sport)
     with ScraperFactory.create_scraper(engine_type=engine, sport_type=sport, timeout=timeout) as scraper:
         return scraper.fetch_and_parse_league(league_url)
+
+
+def scrape_module(
+    url: str,
+    module_id: str,
+    sport: str | None = None,
+    engine: str = "playwright",
+    timeout: int = 10,
+    params: dict[str, Any] | None = None,
+    modules_dir: str | None = None,
+) -> dict[str, Any]:
+    from modules import get_registry
+
+    registry = get_registry(modules_dir)
+    resolved_sport = _resolve_sport(url, sport)
+    with ScraperFactory.create_scraper(engine_type=engine, sport_type=resolved_sport, timeout=timeout) as scraper:
+        return scraper.fetch_and_parse_module(module_id=module_id, url=url, params=params, registry=registry)
+
+
+def list_modules(sport: str | None = None, modules_dir: str | None = None) -> list[dict[str, Any]]:
+    from modules import get_registry
+
+    registry = get_registry(modules_dir)
+    return [meta.to_dict() for meta in registry.list_modules(sport=sport)]

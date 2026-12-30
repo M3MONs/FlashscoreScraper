@@ -53,6 +53,14 @@ class BaseParser:
     def _parse_event(self, url: str, data: Any) -> Dict[str, Any]:
         """Extracts structured event data from raw HTML."""
         soup = BeautifulSoup(data, "html.parser")
+        if type(self) is BaseParser:
+            from modules import ModuleKind, ParseContext, get_registry
+
+            custom = get_registry().get_by_kind(self.sport_type, ModuleKind.EVENT)
+            if custom is not None:
+                parsed = custom.parse(soup, ParseContext(sport=self.sport_type, url=url))
+                return parsed if isinstance(parsed, dict) else {"data": parsed}
+
         event = EventData(
             date=self._parse_event_date(soup),
             participants=self._parse_event_participants(soup),
@@ -86,22 +94,34 @@ class BaseParser:
 
     def _detect_generic_tab_types(self, tabs_container: Tag, tab_labels: set[str]) -> list[GenericEventInfo]:
         """Builds a list of GenericEventInfo from anchor tags when no sport-specific enum exists."""
-        result = []
+        from modules import ModuleKind, get_registry
+
+        custom_info = {
+            mod.module_id: mod
+            for mod in get_registry().get_custom_by_kind(self.sport_type, ModuleKind.EVENT_INFO)
+        }
+        result: list[GenericEventInfo] = []
+        seen: set[str] = set()
         for a_tag in tabs_container.find_all("a", attrs={"data-analytics-alias": True}):
             alias = str(a_tag.get("data-analytics-alias", ""))
             if alias in ("match-summary", "odds-comparison"):
                 continue
             btn = a_tag.find("button", attrs={"data-testid": "wcl-tab"})
             label = btn.get_text(strip=True).lower() if btn else alias
-            url_path = self._extract_info_path(str(a_tag.get("href", "")))
-            if label and url_path and label not in self._MAIN_TAB_LABELS:
-                result.append(GenericEventInfo(tab_label=label, url_path=url_path, wait_for_selector=self._INFO_SELECTOR_MAP.get(label)))
+            custom_mod = custom_info.get(label)
+            url_path = (custom_mod.url_path if custom_mod and custom_mod.url_path else None) or self._extract_info_path(str(a_tag.get("href", "")))
+            wait_sel = (custom_mod.wait_for_selector if custom_mod else None) or self._INFO_SELECTOR_MAP.get(label)
+            if label and url_path and label not in self._MAIN_TAB_LABELS and label not in seen:
+                seen.add(label)
+                result.append(GenericEventInfo(tab_label=label, url_path=url_path, wait_for_selector=wait_sel))
         if not result:
-            result = [
-                GenericEventInfo(tab_label=l, url_path=f"{l}/", wait_for_selector=self._INFO_SELECTOR_MAP.get(l))  # noqa: E741
-                for l in sorted(tab_labels)  # noqa: E741
-                if l not in self._MAIN_TAB_LABELS
-            ]
+            for l in sorted(tab_labels):  # noqa: E741
+                if l in self._MAIN_TAB_LABELS:
+                    continue
+                custom_mod = custom_info.get(l)
+                url_path = (custom_mod.url_path if custom_mod and custom_mod.url_path else f"{l}/")
+                wait_sel = (custom_mod.wait_for_selector if custom_mod else None) or self._INFO_SELECTOR_MAP.get(l)
+                result.append(GenericEventInfo(tab_label=l, url_path=url_path, wait_for_selector=wait_sel))
         return result  # type: ignore
 
     def parse_event_info(self, url: str, data: Any, info_type: str) -> Dict[str, Any]:
@@ -114,6 +134,19 @@ class BaseParser:
     def _parse_event_info(self, url: str, data: Any, info_type: str) -> Dict[str, Any]:
         """Extracts event info data for the given info_type, returning an error payload if unsupported."""
         soup = BeautifulSoup(data, "html.parser")
+        if type(self) is BaseParser:
+            from modules import ModuleKind, ParseContext, get_registry
+
+            custom_modules = {
+                mod.module_id: mod
+                for mod in get_registry().get_custom_by_kind(self.sport_type, ModuleKind.EVENT_INFO)
+            }
+            if info_type in custom_modules:
+                parsed = custom_modules[info_type].parse(soup, ParseContext(sport=self.sport_type, url=url))
+                if isinstance(parsed, dict) and "info_type" in parsed and "data" in parsed:
+                    return parsed
+                return EventInfoData(info_type=info_type, data=parsed).__dict__
+
         from models.event_info.event_info_factory import get_event_info_enum
 
         try:
